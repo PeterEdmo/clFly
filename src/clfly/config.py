@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -74,10 +75,15 @@ def read_dotenv(path: Path) -> dict[str, str]:
     return values
 
 
-def default_cache_dir() -> Path:
-    xdg = os.environ.get("XDG_CACHE_HOME")
+def default_cache_dir(env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    xdg = source.get("XDG_CACHE_HOME")
     if xdg:
         return Path(xdg) / "clfly"
+    if sys.platform == "win32":
+        local_app_data = source.get("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data) / "clfly"
     return Path.home() / ".cache" / "clfly"
 
 
@@ -86,6 +92,10 @@ def default_config_dir(env: Mapping[str, str] | None = None) -> Path:
     xdg = source.get("XDG_CONFIG_HOME")
     if xdg:
         return Path(xdg) / "clfly"
+    if sys.platform == "win32":
+        app_data = source.get("APPDATA")
+        if app_data:
+            return Path(app_data) / "clfly"
     return Path.home() / ".config" / "clfly"
 
 
@@ -130,7 +140,7 @@ def upsert_dotenv_key(path: Path, key: str, value: str) -> None:
 
     dir_existed = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not dir_existed:
+    if not dir_existed and os.name == "posix":
         try:
             os.chmod(path.parent, 0o700)
         except OSError:
@@ -155,7 +165,8 @@ def upsert_dotenv_key(path: Path, key: str, value: str) -> None:
     payload = "\n".join(updated_lines) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix="env-", dir=path.parent)
     try:
-        os.chmod(tmp_name, 0o600)
+        if os.name == "posix":
+            os.chmod(tmp_name, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(payload)
         os.replace(tmp_name, path)
@@ -288,6 +299,6 @@ def load_settings(
             _get("CLFLY_AVIATIONSTACK_MAX_CALLS_PER_MONTH"),
             DEFAULT_AVIATIONSTACK_MONTHLY_CAP,
         ),
-        cache_dir=default_cache_dir(),
+        cache_dir=default_cache_dir(source_env),
         config_sources=loaded_sources,
     )

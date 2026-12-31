@@ -191,6 +191,8 @@ build_src = work_dir / "pkg"
 build_src.mkdir(parents=True, exist_ok=True)
 shutil.copy2(repo_root / "pyproject.toml", build_src / "pyproject.toml")
 shutil.copy2(repo_root / "README.md", build_src / "README.md")
+if (repo_root / "LICENSE").is_file():
+    shutil.copy2(repo_root / "LICENSE", build_src / "LICENSE")
 shutil.copytree(
     repo_root / "src",
     build_src / "src",

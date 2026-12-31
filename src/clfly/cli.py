@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -160,7 +161,8 @@ def _handle_add_key(console: Console, err_console: Console, provider_key: str) -
         err_console.print(f"[red]Error:[/red] Could not write {target}: {exc}")
         sys.exit(1)
 
-    console.print(f"[green]Saved[/green] {env_var} to {target} (permissions 0600).")
+    perm_note = " (permissions 0600)" if os.name == "posix" else ""
+    console.print(f"[green]Saved[/green] {env_var} to {target}{perm_note}.")
     shadow = detect_key_override(env_var, target)
     if shadow:
         err_console.print(
@@ -250,7 +252,7 @@ def _output_flight(
 @click.option(
     "--add-key",
     is_flag=True,
-    help="Interactively save a provider API key to ~/.config/clfly/.env (0600).",
+    help="Interactively save a provider API key to the user config .env file.",
 )
 @click.option(
     "--from-json",

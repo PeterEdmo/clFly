@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Verify version against tag
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import ast
+          import os
+          import pathlib
+          import sys
+
+          init_ast = ast.parse(pathlib.Path("src/clfly/__init__.py").read_text(encoding="utf-8"))
+          init_version = None
+          for node in init_ast.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "__version__":
+                          init_version = ast.literal_eval(node.value)
+
+          if not isinstance(init_version, str) or not init_version:
+              sys.exit(f"Could not read valid __version__ from src/clfly/__init__.py: {init_version!r}")
+
+          if os.environ.get("REF_TYPE") == "tag":
+              tag = os.environ["REF_NAME"]
+              expected = tag.removeprefix("v")
+              if expected != init_version:
+                  sys.exit(f"Tag mismatch: tag={tag!r} (expected {expected!r}), __version__={init_version!r}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"value={init_version}\n")
+          print(f"Verified version: {init_version}")
+          PY
+
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist
+
+      - name: Verify archives and generate SHA256SUMS
+        env:
+          PKG_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          python - <<'PY'
+          import email
+          import os
+          import pathlib
+          import sys
+          import tarfile
+          import zipfile
+
+          expected_version = os.environ["PKG_VERSION"]
+          required_data = {"airlines.json", "airports.json", "coastlines_110m.json"}
+
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          sdists = sorted(pathlib.Path("dist").glob("*.tar.gz"))
+          if len(wheels) != 1 or len(sdists) != 1:
+              sys.exit(f"Expected 1 wheel and 1 sdist, got wheels={wheels}, sdists={sdists}")
+
+          wheel = wheels[0]
+          sdist = sdists[0]
+
+          with zipfile.ZipFile(wheel) as zf:
+              names = set(zf.namelist())
+              missing = {f for f in required_data if f"clfly/data/{f}" not in names}
+              if missing:
+                  sys.exit(f"Wheel missing data files: {sorted(missing)}")
+              meta_names = [n for n in names if n.endswith(".dist-info/METADATA")]
+              if len(meta_names) != 1:
+                  sys.exit(f"Expected 1 METADATA entry in wheel, found {meta_names}")
+              meta = email.message_from_bytes(zf.read(meta_names[0]))
+              if meta.get("Version") != expected_version:
+                  sys.exit(f"Wheel metadata Version={meta.get('Version')!r}, expected {expected_version!r}")
+              if meta.get("License-Expression") != "MIT":
+                  sys.exit(f"Wheel metadata License-Expression={meta.get('License-Expression')!r}, expected 'MIT'")
+              if not any(n.endswith(".dist-info/licenses/LICENSE") for n in names):
+                  sys.exit("Wheel missing dist-info/licenses/LICENSE")
+
+          with tarfile.open(sdist, "r:gz") as tf:
+              names = set(tf.getnames())
+              missing = {
+                  f
+                  for f in required_data
+                  if not any(n.endswith(f"/src/clfly/data/{f}") for n in names)
+              }
+              if missing:
+                  sys.exit(f"Sdist missing data files: {sorted(missing)}")
+              if not any(n.endswith("/LICENSE") for n in names):
+                  sys.exit("Sdist missing LICENSE")
+
+          print(f"Verified archives: {wheel.name}, {sdist.name}")
+          PY
+          cd dist
+          sha256sum clfly-*.whl clfly-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+
+  smoke-test:
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Verify checksums
+        shell: bash
+        run: |
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c SHA256SUMS
+          else
+            shasum -a 256 -c SHA256SUMS
+          fi
+
+      - name: Install wheel and run tests
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install dist/clfly-*.whl
+          python -m unittest discover -s tests -v
+          tmp="$(mktemp -d)"
+          cd "$tmp"
+          clfly --version
+          clfly --demo BA177 --json > demo.json
+          python -c 'import json; d = json.load(open("demo.json", encoding="utf-8")); assert d["flight_iata"] == "BA177"'
+          clfly --demo QF11 --ascii > /dev/null
+
+      - name: Verify sdist installs cleanly (Linux)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        shell: bash
+        run: |
+          python -m venv /tmp/sdist-venv
+          /tmp/sdist-venv/bin/pip install --upgrade pip
+          /tmp/sdist-venv/bin/pip install dist/clfly-*.tar.gz
+          /tmp/sdist-venv/bin/clfly --version
+          /tmp/sdist-venv/bin/clfly --demo BA177 --json > /dev/null
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: smoke-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=(--verify-tag --title "$TAG" --generate-notes)
+          if [[ "$TAG" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/* "${flags[@]}"

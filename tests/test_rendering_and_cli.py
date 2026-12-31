@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 import tempfile
 import unittest
@@ -161,7 +162,8 @@ class TestRenderingAndCLI(unittest.TestCase):
             res_save = runner.invoke(main, ["--add-key"], input="1\nsuper-secret-aero-key\n", env=env)
             self.assertEqual(res_save.exit_code, 0, msg=res_save.output)
             self.assertNotIn("super-secret-aero-key", res_save.output)
-            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
             self.assertEqual(read_dotenv(target)["AEROAPI_API_KEY"], "super-secret-aero-key")
 
             # Decline overwrite keeps old key intact
