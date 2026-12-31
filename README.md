@@ -6,6 +6,20 @@ Terminal flight tracker with crisp Unicode Braille maps (`2×4` subpixels per ce
 2. **Aviationstack** (`AVIATIONSTACK_API_KEY`) — schedules, gates/terminals, delays, live telemetry (uses `http://` by default for free tier).
 3. **`adsb.lol` + `adsbdb`** (zero-key fallback) — live ADS-B position, ground speed, true airspeed (`tas`) when broadcast, and route origin/destination lookup.
 
+## Screenshots
+
+**AeroAPI** (`clfly JBU162`) — Unicode Braille map with route, terminal/gate/baggage info, and estimated position:
+
+![clfly tracking JetBlue flight JBU162 from San Juan to Boston using AeroAPI with a Unicode Braille map](docs/screenshots/aeroapi.png)
+
+**Aviationstack** (`clfly CHH766 --provider aviationstack`) — Unicode Braille map with live ADS-B telemetry and flight details:
+
+![clfly tracking Hainan Airlines flight CHH766 from Moscow to Haikou using Aviationstack with live ADS-B telemetry](docs/screenshots/aviationstack.png)
+
+**ASCII fallback** (`clfly --demo --ascii`) — `--ascii` renderer for terminals without Unicode Braille support:
+
+![clfly BA177 demo rendered with the ASCII fallback map and flight telemetry panel](docs/screenshots/ascii.png)
+
 ## Installation
 
 Requires Python `3.11+` and runtime dependencies `click`, `requests`, and `rich`. Supports **Linux**, **macOS**, and **Windows**.
