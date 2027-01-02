@@ -13,13 +13,17 @@ from pathlib import Path
 from click.testing import CliRunner
 from rich.console import Console
 
+from unittest.mock import patch
+
 from clfly.cli import main
 from clfly.config import read_dotenv
-from clfly.demo import build_demo_flight
-from clfly.models import TrackedFlight
+from clfly.demo import build_demo_airspace, build_demo_flight
+from clfly.models import AirspaceSnapshot, TrackedFlight, TrackPoint, Coord
 from clfly.render.canvas import AsciiCanvas, BrailleCanvas
 from clfly.render.dashboard import build_dashboard
 from clfly.render.map_view import heading_glyph, render_flight_map
+from clfly.render.profile import render_track_profile
+from clfly.render.radar_view import build_radar_dashboard, render_radar_map
 
 
 class TestRenderingAndCLI(unittest.TestCase):
@@ -219,6 +223,146 @@ class TestRenderingAndCLI(unittest.TestCase):
             # Invalid combination rejected
             res_conflict = runner.invoke(main, ["--add-key", "--demo"], env=env)
             self.assertNotEqual(res_conflict.exit_code, 0)
+
+    def test_tracked_flight_legacy_snapshot_backwards_compat(self) -> None:
+        legacy = {
+            "flight_iata": "BA177",
+            "flight_icao": "BAW177",
+            "flight_number": "177",
+            "airline_name": "British Airways",
+            "status": "Active",
+            "flight_date": "2026-12-30",
+            "departure": {"iata": "JFK", "coord": {"lat": 40.64, "lon": -73.78}},
+            "arrival": {"iata": "LHR", "coord": {"lat": 51.47, "lon": -0.46}},
+            "aircraft": None,
+            "live": {
+                "updated": "2026-12-30T12:00:00+00:00",
+                "lat": 48.0,
+                "lon": -30.0,
+                "is_ground": False,
+            },
+            "position": {"coord": {"lat": 48.0, "lon": -30.0}, "source": "live", "progress": 0.5},
+            "provider": "adsblol",
+        }
+        restored = TrackedFlight.from_dict(legacy)
+        self.assertEqual(restored.codeshares, [])
+        self.assertIsNone(restored.flight_plan)
+        self.assertFalse(restored.diverted)
+        assert restored.live is not None
+        self.assertEqual(restored.live.nav_modes, ())
+
+    def test_track_profile_and_enriched_dashboard(self) -> None:
+        self.assertIsNone(render_track_profile([], 40, 5))
+        self.assertIsNone(
+            render_track_profile([TrackPoint(coord=Coord(0.0, 0.0), altitude_m=1000.0)], 40, 5)
+        )
+
+        ba = build_demo_flight("BA177")
+        buf = StringIO()
+        console = Console(file=buf, width=120, height=40, force_terminal=False)
+        console.print(build_dashboard(ba, console, show_profile=True))
+        out = buf.getvalue()
+        self.assertIn("Track Profile", out)
+        self.assertIn("Codeshare", out)
+        self.assertIn("AA6999", out)
+        self.assertIn("Filed Rte", out)
+        self.assertIn("HAPIE3", out)
+        self.assertIn("Inbound", out)
+        self.assertIn("--follow-inbound", out)
+        self.assertIn("OFF", out)
+
+        buf_no_prof = StringIO()
+        console_no_prof = Console(file=buf_no_prof, width=120, height=40, force_terminal=False)
+        console_no_prof.print(build_dashboard(ba, console_no_prof, show_profile=False))
+        self.assertNotIn("Track Profile", buf_no_prof.getvalue())
+
+        dal = build_demo_flight("DAL1")
+        buf_dal = StringIO()
+        console_dal = Console(file=buf_dal, width=120, height=40, force_terminal=False)
+        console_dal.print(build_dashboard(dal, console_dal))
+        out_dal = buf_dal.getvalue()
+        self.assertIn("Ind Airspd", out_dal)
+        self.assertIn("Wind", out_dal)
+        self.assertIn("tailwind", out_dal)
+        self.assertIn("OAT", out_dal)
+        self.assertIn("Autopilot", out_dal)
+        self.assertIn("QNH", out_dal)
+        self.assertIn("Signal", out_dal)
+        self.assertIn("RSSI" if "RSSI" in out_dal else "dBFS", out_dal)
+
+    def test_radar_view_and_snapshot_round_trip(self) -> None:
+        snap = build_demo_airspace("JFK", 50.0)
+        raw = json.loads(json.dumps(snap.to_dict()))
+        restored = AirspaceSnapshot.from_dict(raw)
+        self.assertEqual(restored.to_dict(), snap.to_dict())
+
+        braille = render_radar_map(snap, 56, 16, ascii_mode=False).plain
+        ascii_map = render_radar_map(snap, 56, 16, ascii_mode=True).plain
+        self.assertIn("JFK", braille)
+        self.assertIn("JFK", ascii_map)
+
+        for width in (130, 80):
+            buf = StringIO()
+            console = Console(file=buf, width=width, height=34, force_terminal=False)
+            console.print(build_radar_dashboard(snap, console, max_rows=5))
+            out = buf.getvalue()
+            self.assertIn("RADAR JFK", out)
+            self.assertIn("Showing 5 of 10", out)
+            self.assertIn("MIL", out)
+
+    def test_cli_near_reg_no_profile_and_follow_inbound(self) -> None:
+        runner = CliRunner()
+
+        res_near = runner.invoke(main, ["--demo", "--near", "JFK"])
+        self.assertEqual(res_near.exit_code, 0, msg=res_near.output)
+        self.assertIn("RADAR JFK", res_near.output)
+
+        res_near_coord = runner.invoke(main, ["--demo", "--near", "40.64,-73.78", "--ascii", "--json"])
+        self.assertEqual(res_near_coord.exit_code, 0, msg=res_near_coord.output)
+        snap_data = json.loads(res_near_coord.output)
+        self.assertEqual(snap_data["provider"], "adsblol")
+        self.assertGreater(len(snap_data["aircraft"]), 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            radar_json = Path(tmp) / "radar.json"
+            radar_json.write_text(res_near_coord.output, encoding="utf-8")
+            res_from = runner.invoke(main, ["--from-json", str(radar_json)])
+            self.assertEqual(res_from.exit_code, 0, msg=res_from.output)
+            self.assertIn("RADAR", res_from.output)
+
+        res_no_prof = runner.invoke(main, ["--demo", "BA177", "--no-profile"])
+        self.assertEqual(res_no_prof.exit_code, 0)
+        self.assertNotIn("Track Profile", res_no_prof.output)
+
+        # Invalid combinations and bounds
+        self.assertNotEqual(runner.invoke(main, ["BA177", "--near", "JFK"]).exit_code, 0)
+        self.assertNotEqual(runner.invoke(main, ["BA177", "--reg", "N502DN"]).exit_code, 0)
+        self.assertNotEqual(runner.invoke(main, ["--demo", "--near", "JFK", "--radius", "300"]).exit_code, 0)
+        self.assertNotEqual(runner.invoke(main, ["--demo", "--near", "999,0"]).exit_code, 0)
+        self.assertNotEqual(runner.invoke(main, ["--demo", "--follow-inbound"]).exit_code, 0)
+        self.assertNotEqual(runner.invoke(main, ["--demo", "--reg", "N502DN"]).exit_code, 0)
+
+        # --reg calls ProviderChain.fetch_by_registration
+        fake_flight = build_demo_flight("DAL1")
+        with patch("clfly.cli.ProviderChain.fetch_by_registration", return_value=fake_flight) as mock_reg:
+            res_reg = runner.invoke(main, ["--reg", "n502dn", "--provider", "adsblol", "--json"])
+            self.assertEqual(res_reg.exit_code, 0, msg=res_reg.output)
+            mock_reg.assert_called_once()
+            self.assertEqual(mock_reg.call_args.args[0], "N502DN")
+
+        # --follow-inbound defaults to skipping /track to save credits
+        outbound = build_demo_flight("BA177")
+        inbound = build_demo_flight("QF11")
+        with (
+            patch("clfly.cli.ProviderChain.fetch_flight", return_value=outbound),
+            patch("clfly.cli.AeroAPIProvider.fetch_flight", return_value=inbound) as mock_in,
+        ):
+            res_in = runner.invoke(main, ["BA177", "--follow-inbound"])
+            self.assertEqual(res_in.exit_code, 0, msg=res_in.output)
+            mock_in.assert_called_once()
+            self.assertEqual(mock_in.call_args.args[0], "BAW178-demo-prev")
+            self.assertFalse(mock_in.call_args.kwargs["include_track"])
+            self.assertIn("skipped /track", res_in.output)
 
 
 if __name__ == "__main__":

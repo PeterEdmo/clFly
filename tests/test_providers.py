@@ -10,6 +10,7 @@ from typing import Any
 
 from clfly.airlines import AirlineDirectory
 from clfly.airports import AirportDirectory
+from clfly.models import Coord
 from clfly.providers import (
     AdsbLolProvider,
     AeroAPIProvider,
@@ -20,6 +21,7 @@ from clfly.providers import (
     ProviderChain,
     ProviderError,
     QuotaExceededError,
+    normalize_registration,
     parse_flight_ident,
 )
 from clfly.usage import UsageTracker
@@ -362,6 +364,295 @@ class TestProviders(unittest.TestCase):
         with self.assertRaises(ProviderError) as ctx:
             chain.fetch_flight("NOPE1")
         self.assertIn("aeroapi", str(ctx.exception))
+
+    def test_normalize_registration(self) -> None:
+        self.assertEqual(normalize_registration(" n502dn "), "N502DN")
+        self.assertEqual(normalize_registration("g-xlea"), "G-XLEA")
+        with self.assertRaises(ValueError):
+            normalize_registration("   ")
+        with self.assertRaises(ValueError):
+            normalize_registration("BAD/REG")
+
+    def test_aeroapi_tier1_fields_and_registration(self) -> None:
+        def handler(url: str, kwargs: dict[str, Any]) -> FakeResponse:
+            if url.endswith("/flights/BA177") or url.endswith("/flights/G-XLEA"):
+                return FakeResponse(
+                    200,
+                    {
+                        "flights": [
+                            {
+                                "ident": "BAW177",
+                                "ident_iata": "BA177",
+                                "ident_icao": "BAW177",
+                                "operator_icao": "BAW",
+                                "fa_flight_id": "BAW177-999",
+                                "registration": "G-XLEA",
+                                "aircraft_type": "A388",
+                                "status": "En Route",
+                                "diverted": True,
+                                "cancelled": False,
+                                "blocked": True,
+                                "departure_delay": 1200,
+                                "arrival_delay": -300,
+                                "scheduled_out": "2026-12-30T10:00:00Z",
+                                "actual_out": "2026-12-30T10:20:00Z",
+                                "actual_off": "2026-12-30T10:36:00Z",
+                                "scheduled_in": "2026-12-30T17:00:00Z",
+                                "estimated_in": "2026-12-30T16:55:00Z",
+                                "estimated_on": "2026-12-30T16:48:00Z",
+                                "codeshares_iata": ["AA6999", "IB4611", "AA6999"],
+                                "route": "HAPIE3 YAHOO DOTTY",
+                                "route_distance": 3500,
+                                "filed_ete": 24300,
+                                "filed_altitude": 360,
+                                "filed_airspeed": 490,
+                                "filed_airspeed_mach": ".84",
+                                "inbound_fa_flight_id": "BAW178-888",
+                                "origin": {"code_icao": "KJFK", "code_iata": "JFK"},
+                                "destination": {"code_icao": "EGLL", "code_iata": "LHR"},
+                            }
+                        ]
+                    },
+                )
+            return FakeResponse(404, {})
+
+        prov = AeroAPIProvider(
+            "secret-aero",
+            session=FakeSession(handler),  # type: ignore[arg-type]
+        )
+        flight = prov.fetch_flight("BA177", include_track=False)
+        self.assertTrue(flight.diverted)
+        self.assertFalse(flight.cancelled)
+        self.assertTrue(flight.blocked)
+        self.assertEqual(flight.departure.delay_minutes, 20)
+        self.assertEqual(flight.arrival.delay_minutes, -5)
+        self.assertIsNotNone(flight.departure.runway_actual)
+        self.assertIsNotNone(flight.arrival.runway_estimated)
+        self.assertEqual(flight.codeshares, ["AA6999", "IB4611"])
+        self.assertEqual(flight.inbound_flight_id, "BAW178-888")
+        self.assertIsNotNone(flight.flight_plan)
+        assert flight.flight_plan is not None
+        self.assertEqual(flight.flight_plan.route, "HAPIE3 YAHOO DOTTY")
+        self.assertAlmostEqual(flight.flight_plan.distance_km or 0.0, 3500 * 1.609344, delta=0.5)
+        self.assertEqual(flight.flight_plan.ete_seconds, 24300)
+        self.assertAlmostEqual(flight.flight_plan.airspeed_mach or 0.0, 0.84, places=2)
+        self.assertEqual(flight.extra["filed_route"], "HAPIE3 YAHOO DOTTY")
+
+        reg_flight = prov.fetch_by_registration("g-xlea", include_track=False)
+        self.assertEqual(reg_flight.aircraft.registration, "G-XLEA")  # type: ignore[union-attr]
+
+    def test_aviationstack_codeshare_runway_and_chain_skips_reg(self) -> None:
+        def handler(url: str, kwargs: dict[str, Any]) -> FakeResponse:
+            return FakeResponse(
+                200,
+                {
+                    "data": [
+                        {
+                            "flight_status": "diverted",
+                            "flight_date": "2026-12-30",
+                            "departure": {
+                                "iata": "JFK",
+                                "scheduled": "2026-12-30T10:00:00+00:00",
+                                "actual_runway": "2026-12-30T10:18:00+00:00",
+                            },
+                            "arrival": {
+                                "iata": "LHR",
+                                "scheduled": "2026-12-30T17:00:00+00:00",
+                                "estimated_runway": "2026-12-30T17:20:00+00:00",
+                            },
+                            "airline": {"name": "British Airways"},
+                            "flight": {
+                                "iata": "BA177",
+                                "icao": "BAW177",
+                                "number": "177",
+                                "codeshared": {"flight_iata": "aa6999", "flight_icao": "aal6999"},
+                            },
+                        }
+                    ]
+                },
+            )
+
+        avst = AviationstackProvider(
+            "av-key",
+            session=FakeSession(handler),  # type: ignore[arg-type]
+        )
+        flight = avst.fetch_flight("BA177")
+        self.assertTrue(flight.diverted)
+        self.assertEqual(flight.codeshares, ["AA6999"])
+        self.assertIsNotNone(flight.departure.runway_actual)
+        self.assertIsNotNone(flight.arrival.runway_estimated)
+
+        adsb = AdsbLolProvider(
+            session=FakeSession(
+                lambda u, k: FakeResponse(
+                    200,
+                    {"ac": [{"hex": "a641b3", "r": "N502DN", "lat": 40.7, "lon": -73.8, "alt_baro": 15000}]},
+                )
+                if "/reg/N502DN" in u
+                else FakeResponse(404, {})
+            )  # type: ignore[arg-type]
+        )
+        chain = ProviderChain([avst, adsb])
+        reg_flight = chain.fetch_by_registration("N502DN")
+        self.assertEqual(reg_flight.provider, "adsblol")
+        self.assertTrue(any("unsupported" in n for n in reg_flight.fallback_notes))
+
+    def test_adsblol_readsb_fields_adsbdb_midpoint_reg_and_nearby(self) -> None:
+        def handler(url: str, kwargs: dict[str, Any]) -> FakeResponse:
+            if "/reg/N502DN" in url:
+                return FakeResponse(
+                    200,
+                    {
+                        "ac": [
+                            {
+                                "hex": "a641b3",
+                                "type": "mlat",
+                                "flight": "DAL1  ",
+                                "r": "N502DN",
+                                "t": "ZZZZ",
+                                "desc": "AIRBUS A350-941",
+                                "ownOp": "Delta Air Lines",
+                                "year": 2018,
+                                "lat": 51.0,
+                                "lon": -25.0,
+                                "alt_baro": 37000,
+                                "alt_geom": 37450,
+                                "gs": 530.0,
+                                "ias": 278,
+                                "tas": 488.0,
+                                "mach": 0.85,
+                                "track": 75.0,
+                                "geom_rate": 500,
+                                "wd": 255,
+                                "ws": 45,
+                                "oat": -54,
+                                "tat": -26,
+                                "nav_altitude_mcp": 39000,
+                                "nav_heading": 74.0,
+                                "nav_qnh": 1013.2,
+                                "nav_modes": ["autopilot", "vnav"],
+                                "emergency": "lifeguard",
+                                "squawk": "7700",
+                                "category": "A5",
+                                "dbFlags": 1 | 4,
+                                "rssi": -14.2,
+                                "seen_pos": 3.0,
+                            }
+                        ]
+                    },
+                )
+            if "api.adsbdb.com/v0/callsign/DAL1" in url:
+                return FakeResponse(
+                    200,
+                    {
+                        "response": {
+                            "flightroute": {
+                                "callsign_iata": "DL1",
+                                "callsign_icao": "DAL1",
+                                "airline": {
+                                    "name": "Delta Air Lines",
+                                    "country": "United States",
+                                    "callsign": "DELTA",
+                                },
+                                "origin": {
+                                    "iata_code": "JFK",
+                                    "icao_code": "KJFK",
+                                    "municipality": "New York",
+                                    "country_name": "United States",
+                                    "elevation": 13,
+                                    "latitude": 40.6394,
+                                    "longitude": -73.7793,
+                                },
+                                "midpoint": {
+                                    "iata_code": "DUB",
+                                    "icao_code": "EIDW",
+                                    "municipality": "Dublin",
+                                    "country_name": "Ireland",
+                                    "elevation": 242,
+                                    "latitude": 53.4213,
+                                    "longitude": -6.2701,
+                                },
+                                "destination": {
+                                    "iata_code": "LHR",
+                                    "icao_code": "EGLL",
+                                    "municipality": "London",
+                                    "country_name": "United Kingdom",
+                                    "elevation": 83,
+                                    "latitude": 51.4707,
+                                    "longitude": -0.4599,
+                                },
+                            }
+                        }
+                    },
+                )
+            if "/point/40.6394/-73.7793/50" in url:
+                return FakeResponse(
+                    200,
+                    {
+                        "ac": [
+                            {
+                                "hex": "111111",
+                                "flight": "NEAR1",
+                                "lat": 40.68,
+                                "lon": -73.70,
+                                "alt_baro": 3000,
+                                "gs": 210,
+                                "track": 90,
+                                "squawk": "1200",
+                            },
+                            {
+                                "hex": "222222",
+                                "flight": "EMRG1",
+                                "lat": 40.95,
+                                "lon": -73.20,
+                                "alt_baro": 15000,
+                                "gs": 300,
+                                "track": 270,
+                                "squawk": "7700",
+                                "emergency": "general",
+                                "dbFlags": 1,
+                            },
+                            {"hex": "333333", "flight": "NOPOS"},
+                        ]
+                    },
+                )
+            return FakeResponse(404, {})
+
+        prov = AdsbLolProvider(
+            airlines=AirlineDirectory(),
+            session=FakeSession(handler),  # type: ignore[arg-type]
+        )
+        flight = prov.fetch_by_registration("N502DN")
+        assert flight.live is not None
+        self.assertEqual(flight.live.update_source, "MLAT (adsb.lol)")
+        self.assertEqual(flight.live.emergency, "lifeguard")
+        self.assertEqual(flight.live.squawk, "7700")
+        self.assertEqual(flight.live.category, "A5")
+        self.assertEqual(flight.live.db_flags, 5)
+        self.assertEqual(flight.live.nav_modes, ("autopilot", "vnav"))
+        self.assertAlmostEqual(flight.live.oat_c or 0.0, -54.0)
+        self.assertAlmostEqual(flight.live.rssi or 0.0, -14.2)
+        self.assertIsNotNone(flight.live.ias_kmh)
+        self.assertIsNotNone(flight.live.altitude_geom_m)
+        self.assertIsNotNone(flight.live.geom_vertical_mps)
+        self.assertEqual(flight.extra["owner"], "Delta Air Lines")
+        self.assertEqual(flight.extra["year"], "2018")
+        self.assertEqual(flight.extra["squawk"], "7700")
+        assert flight.aircraft is not None
+        self.assertEqual(flight.aircraft.model_name, "AIRBUS A350-941")
+        assert flight.midpoint is not None
+        self.assertEqual(flight.midpoint.iata, "DUB")
+        self.assertEqual(flight.departure.elevation_ft, 13)
+        self.assertEqual(flight.airline_country, "United States")
+        self.assertEqual(flight.airline_callsign, "DELTA")
+
+        snap = prov.fetch_nearby(Coord(lat=40.6394, lon=-73.7793), 50.0, center_label="JFK")
+        self.assertEqual(snap.total_seen, 3)
+        self.assertEqual(len(snap.aircraft), 2)
+        # Emergency aircraft sorts ahead of closer normal traffic
+        self.assertEqual(snap.aircraft[0].callsign, "EMRG1")
+        self.assertTrue(snap.aircraft[0].is_emergency)
+        self.assertEqual(snap.aircraft[1].callsign, "NEAR1")
 
 
 if __name__ == "__main__":

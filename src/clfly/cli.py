@@ -25,8 +25,8 @@ from clfly.config import (
     read_dotenv,
     upsert_dotenv_key,
 )
-from clfly.demo import DEMO_CODES, build_demo_flight
-from clfly.models import TrackedFlight
+from clfly.demo import DEMO_CODES, build_demo_airspace, build_demo_flight
+from clfly.models import AirspaceSnapshot, Coord, TrackedFlight
 from clfly.providers import (
     AdsbLolProvider,
     AeroAPIProvider,
@@ -34,8 +34,10 @@ from clfly.providers import (
     FlightProvider,
     ProviderChain,
     ProviderError,
+    normalize_registration,
 )
 from clfly.render.dashboard import build_dashboard
+from clfly.render.radar_view import build_radar_dashboard
 from clfly.usage import UsageTracker, current_month_key
 
 
@@ -174,13 +176,42 @@ def _handle_add_key(console: Console, err_console: Console, provider_key: str) -
     )
 
 
-def _load_flight_from_json(path: Path) -> TrackedFlight:
+def _load_snapshot_from_json(path: Path) -> TrackedFlight | AirspaceSnapshot:
     if str(path) == "-":
         raw = sys.stdin.read()
     else:
         raw = path.read_text(encoding="utf-8")
     data = json.loads(raw)
+    if isinstance(data, dict) and "center" in data and "aircraft" in data:
+        return AirspaceSnapshot.from_dict(data)
     return TrackedFlight.from_dict(data)
+
+
+def _resolve_near_center(target: str, airports: AirportDirectory) -> tuple[Coord, str]:
+    text = target.strip()
+    if "," in text:
+        parts = text.split(",", 1)
+        try:
+            lat = float(parts[0].strip())
+            lon = float(parts[1].strip())
+        except ValueError as exc:
+            raise click.UsageError(
+                f"Invalid --near coordinate {target!r}; expected AIRPORT or LAT,LON."
+            ) from exc
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            raise click.UsageError(
+                f"Coordinates out of range in {target!r}; lat in [-90, 90], lon in [-180, 180]."
+            )
+        return (Coord(lat=lat, lon=lon), f"{lat:.2f},{lon:.2f}")
+
+    code = text.upper()
+    entry = airports.lookup(iata=code) or airports.lookup(icao=code)
+    if not entry or "lat" not in entry or "lon" not in entry:
+        raise click.UsageError(
+            f"Unknown airport code {code!r} for --near; pass a bundled IATA/ICAO code or LAT,LON."
+        )
+    label = str(entry.get("iata") or entry.get("icao") or code).upper()
+    return (Coord(lat=float(entry["lat"]), lon=float(entry["lon"])), label)
 
 
 def _output_flight(
@@ -191,6 +222,7 @@ def _output_flight(
     ascii_mode: bool,
     units_key: str,
     no_grid: bool,
+    no_profile: bool,
     map_width: int | None,
     map_height: int | None,
 ) -> None:
@@ -204,8 +236,38 @@ def _output_flight(
             ascii_mode=ascii_mode,
             units=units_key,
             show_grid=not no_grid,
+            show_profile=not no_profile,
             map_width=map_width,
             map_height=map_height,
+        )
+    )
+
+
+def _output_radar(
+    snapshot: AirspaceSnapshot,
+    console: Console,
+    *,
+    as_json: bool,
+    ascii_mode: bool,
+    units_key: str,
+    no_grid: bool,
+    map_width: int | None,
+    map_height: int | None,
+    max_rows: int,
+) -> None:
+    if as_json:
+        click.echo(json.dumps(snapshot.to_dict(), indent=2))
+        return
+    console.print(
+        build_radar_dashboard(
+            snapshot,
+            console,
+            ascii_mode=ascii_mode,
+            units=units_key,
+            show_grid=not no_grid,
+            map_width=map_width,
+            map_height=map_height,
+            max_rows=max_rows,
         )
     )
 
@@ -237,6 +299,44 @@ def _output_flight(
     "--no-track",
     is_flag=True,
     help="Skip AeroAPI /track fetch to conserve credits.",
+)
+@click.option(
+    "--no-profile",
+    is_flag=True,
+    help="Hide the altitude and groundspeed profile chart beneath the map.",
+)
+@click.option(
+    "--follow-inbound",
+    is_flag=True,
+    help="Fetch AeroAPI inbound turnaround leg when reported (1 call; skips /track unless --refresh-track).",
+)
+@click.option(
+    "--reg",
+    "registration",
+    type=str,
+    default=None,
+    help="Track an aircraft by tail number/registration (e.g. N502DN, G-XLEA).",
+)
+@click.option(
+    "--near",
+    "near_target",
+    type=str,
+    default=None,
+    help="Show zero-key adsb.lol radar around an airport code (e.g. JFK) or LAT,LON.",
+)
+@click.option(
+    "--radius",
+    type=click.IntRange(1, 250),
+    default=50,
+    show_default=True,
+    help="Search radius in nautical miles for --near (max 250).",
+)
+@click.option(
+    "--max-rows",
+    type=click.IntRange(5, 100),
+    default=18,
+    show_default=True,
+    help="Maximum aircraft rows displayed in the --near radar table.",
 )
 @click.option(
     "--keep-watching",
@@ -297,6 +397,12 @@ def main(
     interval: int,
     refresh_track: bool,
     no_track: bool,
+    no_profile: bool,
+    follow_inbound: bool,
+    registration: str | None,
+    near_target: str | None,
+    radius: int,
+    max_rows: int,
     keep_watching: bool,
     ignore_local_quota: bool,
     show_usage: bool,
@@ -323,9 +429,17 @@ def main(
     units_key = units.lower()
 
     if add_key:
-        if demo or from_json is not None or show_usage or watch:
+        if (
+            demo
+            or from_json is not None
+            or show_usage
+            or watch
+            or near_target is not None
+            or registration is not None
+            or follow_inbound
+        ):
             raise click.UsageError(
-                "--add-key cannot be combined with --demo, --from-json, --usage, or --watch."
+                "--add-key cannot be combined with --demo, --from-json, --usage, --watch, --near, --reg, or --follow-inbound."
             )
         _handle_add_key(console, err_console, provider_key)
         return
@@ -335,35 +449,155 @@ def main(
         return
 
     if from_json is not None:
-        if demo or watch:
-            raise click.UsageError("--from-json cannot be combined with --demo or --watch.")
+        if demo or watch or near_target is not None or registration is not None or follow_inbound:
+            raise click.UsageError(
+                "--from-json cannot be combined with --demo, --watch, --near, --reg, or --follow-inbound."
+            )
         try:
-            flight = _load_flight_from_json(from_json)
+            snapshot = _load_snapshot_from_json(from_json)
         except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
             err_console.print(f"[red]Error:[/red] Failed to load snapshot: {exc}")
             sys.exit(1)
-        _output_flight(
-            flight,
-            console,
-            as_json=as_json,
-            ascii_mode=ascii_mode,
-            units_key=units_key,
-            no_grid=no_grid,
-            map_width=map_width,
-            map_height=map_height,
-        )
+        if isinstance(snapshot, AirspaceSnapshot):
+            _output_radar(
+                snapshot,
+                console,
+                as_json=as_json,
+                ascii_mode=ascii_mode,
+                units_key=units_key,
+                no_grid=no_grid,
+                map_width=map_width,
+                map_height=map_height,
+                max_rows=max_rows,
+            )
+        else:
+            _output_flight(
+                snapshot,
+                console,
+                as_json=as_json,
+                ascii_mode=ascii_mode,
+                units_key=units_key,
+                no_grid=no_grid,
+                no_profile=no_profile,
+                map_width=map_width,
+                map_height=map_height,
+            )
         return
 
-    code = flight_code
-    if not code:
-        if demo:
-            code = "BA177"
-        else:
+    if near_target is not None:
+        if flight_code or registration is not None or follow_inbound:
             raise click.UsageError(
-                "Provide a FLIGHT_CODE (e.g. `clfly BA177`), pass --demo, or pass --from-json."
+                "--near cannot be combined with FLIGHT_CODE, --reg, or --follow-inbound."
             )
+        airports = AirportDirectory(cache_path=settings.cache_dir / "airports_cache.json")
+        center, label = _resolve_near_center(near_target, airports)
+        if demo:
+            radar_snap = build_demo_airspace(label, float(radius), center=center)
+            _output_radar(
+                radar_snap,
+                console,
+                as_json=as_json,
+                ascii_mode=ascii_mode,
+                units_key=units_key,
+                no_grid=no_grid,
+                map_width=map_width,
+                map_height=map_height,
+                max_rows=max_rows,
+            )
+            return
+
+        if watch and interval < 15:
+            err_console.print(
+                f"[yellow]Warning:[/yellow] polling adsb.lol every {interval}s can exhaust the keyless 500/day IP quota."
+            )
+        adsb_radar = AdsbLolProvider(
+            airports=airports,
+            airlines=AirlineDirectory(),
+            timeout_s=settings.timeout_s,
+        )
+        try:
+            radar_snap = adsb_radar.fetch_nearby(center, float(radius), center_label=label)
+        except ProviderError as exc:
+            err_console.print(f"[red]Error:[/red] {exc}")
+            sys.exit(1)
+
+        if as_json or not watch:
+            _output_radar(
+                radar_snap,
+                console,
+                as_json=as_json,
+                ascii_mode=ascii_mode,
+                units_key=units_key,
+                no_grid=no_grid,
+                map_width=map_width,
+                map_height=map_height,
+                max_rows=max_rows,
+            )
+            return
+
+        try:
+            with Live(
+                build_radar_dashboard(
+                    radar_snap,
+                    console,
+                    ascii_mode=ascii_mode,
+                    units=units_key,
+                    show_grid=not no_grid,
+                    map_width=map_width,
+                    map_height=map_height,
+                    max_rows=max_rows,
+                ),
+                console=console,
+                refresh_per_second=1,
+                screen=False,
+            ) as live:
+                while True:
+                    time.sleep(interval)
+                    try:
+                        radar_snap = adsb_radar.fetch_nearby(
+                            center, float(radius), center_label=label
+                        )
+                    except ProviderError as exc:
+                        err_console.print(f"[yellow]Refresh failed:[/yellow] {exc}")
+                        continue
+                    live.update(
+                        build_radar_dashboard(
+                            radar_snap,
+                            console,
+                            ascii_mode=ascii_mode,
+                            units=units_key,
+                            show_grid=not no_grid,
+                            map_width=map_width,
+                            map_height=map_height,
+                            max_rows=max_rows,
+                        )
+                    )
+        except KeyboardInterrupt:
+            return
+
+    if registration is not None:
+        if flight_code:
+            raise click.UsageError("--reg cannot be combined with a positional FLIGHT_CODE.")
+        if demo:
+            raise click.UsageError("--reg cannot be combined with --demo.")
+        try:
+            clean_reg = normalize_registration(registration)
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
+        code = clean_reg
+    else:
+        code = flight_code
+        if not code:
+            if demo:
+                code = "BA177"
+            else:
+                raise click.UsageError(
+                    "Provide a FLIGHT_CODE (e.g. `clfly BA177`), --reg, --near, --demo, or --from-json."
+                )
 
     if demo:
+        if follow_inbound:
+            raise click.UsageError("--follow-inbound cannot be combined with --demo.")
         flight = build_demo_flight(code)
         _output_flight(
             flight,
@@ -372,6 +606,7 @@ def main(
             ascii_mode=ascii_mode,
             units_key=units_key,
             no_grid=no_grid,
+            no_profile=no_profile,
             map_width=map_width,
             map_height=map_height,
         )
@@ -392,8 +627,12 @@ def main(
             f"[yellow]Warning:[/yellow] polling every {interval}s can burn monthly API quotas quickly."
         )
 
-    def _fetch(first_tick: bool):
+    def _fetch(first_tick: bool, *, override_ident: str | None = None):
         want_track = (not no_track) and (first_tick or refresh_track)
+        if override_ident is not None:
+            return chain.fetch_flight(override_ident, force_icao=True, include_track=want_track)
+        if registration is not None:
+            return chain.fetch_by_registration(code, include_track=want_track)
         return chain.fetch_flight(code, force_icao=icao, include_track=want_track)
 
     try:
@@ -401,6 +640,33 @@ def main(
     except ProviderError as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         sys.exit(1)
+
+    followed_ident: str | None = None
+    if follow_inbound:
+        if flight.inbound_flight_id and flight.provider == "aeroapi":
+            aero = next((p for p in chain.providers if p.name == "aeroapi"), None)
+            if isinstance(aero, AeroAPIProvider):
+                orig_ident = flight.display_ident
+                want_inbound_track = refresh_track and not no_track
+                try:
+                    inbound = aero.fetch_flight(
+                        flight.inbound_flight_id,
+                        force_icao=True,
+                        include_track=want_inbound_track,
+                    )
+                except ProviderError as exc:
+                    err_console.print(f"[yellow]Inbound lookup failed:[/yellow] {exc}")
+                else:
+                    note = f"followed inbound leg from {orig_ident}"
+                    if not want_inbound_track:
+                        note += " (skipped /track to save credits)"
+                    inbound.fallback_notes = [note, *inbound.fallback_notes]
+                    followed_ident = flight.inbound_flight_id
+                    flight = inbound
+        else:
+            err_console.print(
+                f"[yellow]Note:[/yellow] no AeroAPI inbound leg ID reported for {flight.display_ident}."
+            )
 
     if as_json or not watch:
         _output_flight(
@@ -410,6 +676,7 @@ def main(
             ascii_mode=ascii_mode,
             units_key=units_key,
             no_grid=no_grid,
+            no_profile=no_profile,
             map_width=map_width,
             map_height=map_height,
         )
@@ -424,6 +691,7 @@ def main(
                 ascii_mode=ascii_mode,
                 units=units_key,
                 show_grid=not no_grid,
+                show_profile=not no_profile,
                 map_width=map_width,
                 map_height=map_height,
             ),
@@ -436,7 +704,7 @@ def main(
                     break
                 time.sleep(interval)
                 try:
-                    updated = _fetch(first_tick=False)
+                    updated = _fetch(first_tick=False, override_ident=followed_ident)
                 except ProviderError as exc:
                     err_console.print(f"[yellow]Refresh failed:[/yellow] {exc}")
                     continue
@@ -452,6 +720,7 @@ def main(
                         ascii_mode=ascii_mode,
                         units=units_key,
                         show_grid=not no_grid,
+                        show_profile=not no_profile,
                         map_width=map_width,
                         map_height=map_height,
                     )

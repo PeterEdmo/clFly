@@ -15,6 +15,7 @@ from clfly.models import (
     AircraftInfo,
     AirportInfo,
     Coord,
+    FlightPlanInfo,
     LiveTelemetry,
     TrackedFlight,
     TrackPoint,
@@ -22,11 +23,13 @@ from clfly.models import (
 from clfly.providers.base import (
     FEET_TO_METERS,
     KNOTS_TO_KMH,
+    STATUTE_MILES_TO_KM,
     AuthError,
     FlightNotFoundError,
     MissingApiKeyError,
     ProviderError,
     QuotaExceededError,
+    normalize_registration,
     parse_flight_ident,
     parse_iso_datetime,
     redact_secret,
@@ -50,6 +53,72 @@ def _delay_minutes(scheduled: datetime | None, actual_or_est: datetime | None) -
     if not scheduled or not actual_or_est:
         return None
     return round((actual_or_est - scheduled).total_seconds() / 60.0)
+
+
+def _as_num(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_codeshares(item: dict[str, Any]) -> list[str]:
+    raw = item.get("codeshares_iata") or item.get("codeshares")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if isinstance(entry, str):
+            code = entry.strip().upper()
+            if code and code not in seen:
+                seen.add(code)
+                out.append(code)
+    return out
+
+
+def _build_flight_plan(item: dict[str, Any]) -> FlightPlanInfo | None:
+    route_raw = item.get("route")
+    route = route_raw.strip() if isinstance(route_raw, str) and route_raw.strip() else None
+
+    dist_sm = _as_num(item.get("route_distance"))
+    distance_km = dist_sm * STATUTE_MILES_TO_KM if dist_sm is not None and dist_sm > 0 else None
+
+    ete_raw = item.get("filed_ete")
+    ete_seconds = (
+        int(ete_raw)
+        if isinstance(ete_raw, int) and not isinstance(ete_raw, bool) and ete_raw > 0
+        else None
+    )
+
+    alt_h = _as_num(item.get("filed_altitude"))
+    altitude_m = alt_h * 100.0 * FEET_TO_METERS if alt_h is not None and alt_h > 0 else None
+
+    spd_kt = _as_num(item.get("filed_airspeed"))
+    airspeed_kmh = spd_kt * KNOTS_TO_KMH if spd_kt is not None and spd_kt > 0 else None
+
+    mach = _as_num(item.get("filed_airspeed_mach"))
+    airspeed_mach = mach if mach is not None and mach > 0 else None
+
+    if not any((route, distance_km, ete_seconds, altitude_m, airspeed_kmh, airspeed_mach)):
+        return None
+    return FlightPlanInfo(
+        route=route,
+        distance_km=distance_km,
+        ete_seconds=ete_seconds,
+        altitude_m=altitude_m,
+        airspeed_kmh=airspeed_kmh,
+        airspeed_mach=airspeed_mach,
+    )
 
 
 def _select_best_flight(flights: list[dict[str, Any]]) -> dict[str, Any]:
@@ -169,6 +238,9 @@ class AeroAPIProvider:
         terminal: str | None,
         gate: str | None,
         baggage: str | None = None,
+        runway_estimated: datetime | None = None,
+        runway_actual: datetime | None = None,
+        explicit_delay_s: Any = None,
     ) -> AirportInfo:
         info = raw_airport if isinstance(raw_airport, dict) else {}
         iata = info.get("code_iata")
@@ -184,7 +256,11 @@ class AeroAPIProvider:
             city = city or lookup.get("city")
             iata = iata or lookup.get("iata")
             icao = icao or lookup.get("icao")
-        delay = _delay_minutes(scheduled, actual or estimated)
+        delay_s_num = _as_num(explicit_delay_s)
+        if delay_s_num is not None:
+            delay: int | None = round(delay_s_num / 60.0)
+        else:
+            delay = _delay_minutes(scheduled, actual or estimated)
         if delay is not None and abs(delay) < 1:
             delay = 0
         return AirportInfo(
@@ -200,6 +276,8 @@ class AeroAPIProvider:
             scheduled=scheduled,
             estimated=estimated,
             actual=actual,
+            runway_estimated=runway_estimated,
+            runway_actual=runway_actual,
             coord=coord,
         )
 
@@ -266,6 +344,9 @@ class AeroAPIProvider:
             actual=parse_iso_datetime(item.get("actual_out") or item.get("actual_off")),
             terminal=item.get("terminal_origin"),
             gate=item.get("gate_origin"),
+            runway_estimated=parse_iso_datetime(item.get("estimated_off")),
+            runway_actual=parse_iso_datetime(item.get("actual_off")),
+            explicit_delay_s=item.get("departure_delay"),
         )
         arr = self._build_airport(
             item.get("destination"),
@@ -275,6 +356,9 @@ class AeroAPIProvider:
             terminal=item.get("terminal_destination"),
             gate=item.get("gate_destination"),
             baggage=item.get("baggage_claim"),
+            runway_estimated=parse_iso_datetime(item.get("estimated_on")),
+            runway_actual=parse_iso_datetime(item.get("actual_on")),
+            explicit_delay_s=item.get("arrival_delay"),
         )
 
         raw_pos = item.get("last_position")
@@ -316,8 +400,11 @@ class AeroAPIProvider:
         if isinstance(raw_progress, (int, float)):
             provider_progress = min(1.0, max(0.0, float(raw_progress) / 100.0))
 
-        status = str(item.get("status") or ("Cancelled" if item.get("cancelled") else "Unknown"))
-        if item.get("diverted"):
+        diverted = bool(item.get("diverted"))
+        cancelled = bool(item.get("cancelled"))
+        blocked = bool(item.get("blocked"))
+        status = str(item.get("status") or ("Cancelled" if cancelled else "Unknown"))
+        if diverted and "diverted" not in status.lower():
             status = f"{status} (Diverted)"
 
         position = estimate_position(
@@ -337,11 +424,18 @@ class AeroAPIProvider:
         flight_number = str(item.get("flight_number")) if item.get("flight_number") is not None else None
         flight_date = dep.scheduled.date().isoformat() if dep.scheduled else None
 
+        flight_plan = _build_flight_plan(item)
+        codeshares = _parse_codeshares(item)
+        inbound_raw = item.get("inbound_fa_flight_id")
+        inbound_flight_id = (
+            inbound_raw.strip() if isinstance(inbound_raw, str) and inbound_raw.strip() else None
+        )
+
         extra: dict[str, Any] = {}
         if fa_flight_id:
             extra["fa_flight_id"] = fa_flight_id
-        if item.get("route"):
-            extra["filed_route"] = item["route"]
+        if flight_plan and flight_plan.route:
+            extra["filed_route"] = flight_plan.route
 
         return TrackedFlight(
             flight_iata=flight_iata,
@@ -358,4 +452,19 @@ class AeroAPIProvider:
             provider=self.name,
             track=track,
             extra=extra,
+            codeshares=codeshares,
+            flight_plan=flight_plan,
+            inbound_flight_id=inbound_flight_id,
+            diverted=diverted,
+            cancelled=cancelled,
+            blocked=blocked,
         )
+
+    def fetch_by_registration(
+        self,
+        reg: str,
+        *,
+        include_track: bool = True,
+    ) -> TrackedFlight:
+        clean = normalize_registration(reg)
+        return self.fetch_flight(clean, force_icao=True, include_track=include_track)

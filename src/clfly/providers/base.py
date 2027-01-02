@@ -6,14 +6,17 @@ import re
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
-from clfly.models import TrackedFlight
+from clfly.models import AirspaceSnapshot, Coord, TrackedFlight
 
 FEET_TO_METERS = 0.3048
 KNOTS_TO_KMH = 1.852
+NM_TO_KM = 1.852
+STATUTE_MILES_TO_KM = 1.609344
 FPM_TO_MPS = 0.00508
 
 _ICAO_IDENT_RE = re.compile(r"^[A-Z]{3}\d{1,4}[A-Z]?$")
 _IATA_IDENT_RE = re.compile(r"^[A-Z0-9]{2}\d{1,4}[A-Z]?$")
+_REG_RE = re.compile(r"^[A-Z0-9][A-Z0-9-]{1,11}$")
 
 
 class ProviderError(Exception):
@@ -52,6 +55,39 @@ class FlightProvider(Protocol):
         force_icao: bool = False,
         include_track: bool = True,
     ) -> TrackedFlight: ...
+
+
+class RegistrationProvider(Protocol):
+    name: str
+
+    def is_configured(self) -> bool: ...
+
+    def fetch_by_registration(
+        self,
+        reg: str,
+        *,
+        include_track: bool = True,
+    ) -> TrackedFlight: ...
+
+
+class AirspaceProvider(Protocol):
+    name: str
+
+    def fetch_nearby(
+        self,
+        center: Coord,
+        radius_nm: float,
+        *,
+        center_label: str = "",
+    ) -> AirspaceSnapshot: ...
+
+
+def normalize_registration(reg: str) -> str:
+    """Normalize an aircraft tail number / registration for API lookup."""
+    clean = re.sub(r"\s+", "", reg.strip().upper())
+    if not clean or not _REG_RE.match(clean):
+        raise ValueError(f"Invalid aircraft registration: {reg!r}")
+    return clean
 
 
 def parse_flight_ident(code: str, *, force_icao: bool = False) -> tuple[str, Literal["iata", "icao"]]:

@@ -46,6 +46,38 @@ def initial_bearing_deg(a: Coord, b: Coord) -> float:
     return (math.degrees(math.atan2(x, y)) + 360.0) % 360.0
 
 
+def dest_point(origin: Coord, bearing_deg: float, distance_km: float) -> Coord:
+    """Compute destination coordinate given origin, initial bearing (deg), and distance (km)."""
+    if distance_km <= 0.0:
+        return origin
+    lat1 = math.radians(origin.lat)
+    lon1 = math.radians(origin.lon)
+    brng = math.radians(bearing_deg)
+    ang = distance_km / EARTH_RADIUS_KM
+    sin_lat1 = math.sin(lat1)
+    cos_lat1 = math.cos(lat1)
+    sin_ang = math.sin(ang)
+    cos_ang = math.cos(ang)
+
+    sin_lat2 = max(-1.0, min(1.0, sin_lat1 * cos_ang + cos_lat1 * sin_ang * math.cos(brng)))
+    lat2 = math.asin(sin_lat2)
+    y = math.sin(brng) * sin_ang * cos_lat1
+    x = cos_ang - sin_lat1 * sin_lat2
+    lon2 = lon1 + math.atan2(y, x)
+    lon_deg = ((math.degrees(lon2) + 180.0) % 360.0) - 180.0
+    return Coord(lat=math.degrees(lat2), lon=lon_deg)
+
+
+def headwind_component_kmh(
+    track_deg: float,
+    wind_dir_deg: float,
+    wind_speed_kmh: float,
+) -> float:
+    """Return headwind (>0) or tailwind (<0) component along track_deg."""
+    diff_rad = math.radians(wind_dir_deg - track_deg)
+    return wind_speed_kmh * math.cos(diff_rad)
+
+
 def slerp_coord(a: Coord, b: Coord, fraction: float) -> Coord:
     t = min(1.0, max(0.0, fraction))
     if t == 0.0:

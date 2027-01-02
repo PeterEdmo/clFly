@@ -9,8 +9,10 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from clfly.models import AirportInfo, TrackedFlight
+from clfly.geo import headwind_component_kmh
+from clfly.models import AirportInfo, LiveTelemetry, TrackedFlight, decode_db_flags
 from clfly.render.map_view import render_flight_map
+from clfly.render.profile import render_track_profile
 
 KM_TO_NM = 0.539957
 KMH_TO_KT = 0.539957
@@ -121,6 +123,50 @@ def format_age(dt: datetime | None, *, now: datetime | None = None) -> str:
     return f"{delta // 3600}h {(delta % 3600) // 60}m ago"
 
 
+def _format_duration(seconds: int) -> str:
+    hours, rem = divmod(max(0, seconds), 3600)
+    minutes = rem // 60
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m"
+    return f"{minutes}m"
+
+
+def _format_runway_note(ap: AirportInfo, label: str) -> str | None:
+    rwy = ap.runway_actual or ap.runway_estimated
+    if rwy is None:
+        return None
+    gate_ref = ap.actual or ap.estimated or ap.scheduled
+    if gate_ref is not None and abs((rwy - gate_ref).total_seconds()) < 60.0:
+        return None
+    tag = label if ap.runway_actual else f"EST {label}"
+    return f"{rwy.astimezone(UTC).strftime('%H:%M UTC')} {tag}"
+
+
+def _format_airport_desc(ap: AirportInfo) -> str:
+    base = ap.city or ap.name or ap.display_code
+    extras: list[str] = []
+    if ap.country and ap.country.lower() not in base.lower():
+        extras.append(ap.country)
+    if ap.elevation_ft is not None:
+        extras.append(f"{ap.elevation_ft:,} ft")
+    if extras:
+        return f"{base} [dim]({' · '.join(extras)})[/dim]"
+    return base
+
+
+def _format_wind(live: LiveTelemetry, heading_deg: float | None, units: str) -> str | None:
+    if live.wind_dir_deg is None or live.wind_speed_kmh is None:
+        return None
+    base = f"{live.wind_dir_deg:.0f}° / {format_speed(live.wind_speed_kmh, units)}"
+    ref_track = live.direction_deg if live.direction_deg is not None else heading_deg
+    if ref_track is not None:
+        hw = headwind_component_kmh(ref_track, live.wind_dir_deg, live.wind_speed_kmh)
+        if abs(hw) >= 2.0:
+            kind = "headwind" if hw > 0 else "tailwind"
+            base = f"{base} [dim]({format_speed(abs(hw), units)} {kind})[/dim]"
+    return base
+
+
 def _format_time(ap: AirportInfo) -> str:
     dt = ap.actual or ap.estimated or ap.scheduled
     if dt is None:
@@ -175,9 +221,29 @@ def _build_header(flight: TrackedFlight) -> Text:
     header = Text()
     header.append(f" {flight.display_ident}", style="bold white")
     if flight.airline_name:
-        header.append(f"  ·  {flight.airline_name}", style="cyan")
+        airline_label = flight.airline_name
+        if flight.airline_callsign and flight.airline_callsign.lower() not in airline_label.lower():
+            airline_label = f"{airline_label} [{flight.airline_callsign}]"
+        header.append(f"  ·  {airline_label}", style="cyan")
     header.append("  ")
     header.append(f" {flight.status.upper()} ", style="bold black on bright_white")
+    if flight.diverted and "diverted" not in flight.status.lower():
+        header.append(" ")
+        header.append(" DIVERTED ", style="bold black on yellow")
+    if flight.cancelled and "cancelled" not in flight.status.lower():
+        header.append(" ")
+        header.append(" CANCELLED ", style="bold white on red")
+    if flight.blocked:
+        header.append(" ")
+        header.append(" BLOCKED ", style="bold white on grey37")
+    live = flight.live
+    sqk = (live.squawk if live else None) or flight.extra.get("squawk")
+    if live and live.emergency:
+        header.append(" ")
+        header.append(f" EMERG: {live.emergency.upper()} ", style="bold white on red")
+    elif sqk in {"7500", "7600", "7700"}:
+        header.append(" ")
+        header.append(f" SQK {sqk} ", style="bold white on red")
     header.append(" ")
     header.append(f"[{src_label}]", style=src_style)
     header.append(" ")
@@ -195,9 +261,11 @@ def _build_info_panel(flight: TrackedFlight, *, units: str) -> Panel:
 
     # Route & Schedule
     _section("ROUTE")
-    dep_desc = flight.departure.city or flight.departure.name or flight.departure.display_code
-    arr_desc = flight.arrival.city or flight.arrival.name or flight.arrival.display_code
-    table.add_row("From", f"[bold green]{flight.departure.display_code}[/bold green] {dep_desc}")
+    table.add_row(
+        "From",
+        f"[bold green]{flight.departure.display_code}[/bold green] "
+        f"{_format_airport_desc(flight.departure)}",
+    )
     if flight.departure.scheduled or flight.departure.estimated or flight.departure.actual:
         dep_gate = " · ".join(
             p
@@ -208,9 +276,22 @@ def _build_info_panel(flight: TrackedFlight, *, units: str) -> Panel:
             if p
         )
         gate_suffix = f" [dim]({dep_gate})[/dim]" if dep_gate else ""
-        table.add_row("Depart", f"{_format_time(flight.departure)}{gate_suffix}")
+        dep_rwy = _format_runway_note(flight.departure, "OFF")
+        rwy_suffix = f" [dim]· {dep_rwy}[/dim]" if dep_rwy else ""
+        table.add_row("Depart", f"{_format_time(flight.departure)}{gate_suffix}{rwy_suffix}")
 
-    table.add_row("To", f"[bold red]{flight.arrival.display_code}[/bold red] {arr_desc}")
+    if flight.midpoint is not None:
+        table.add_row(
+            "Via",
+            f"[bold yellow]{flight.midpoint.display_code}[/bold yellow] "
+            f"{_format_airport_desc(flight.midpoint)}",
+        )
+
+    table.add_row(
+        "To",
+        f"[bold red]{flight.arrival.display_code}[/bold red] "
+        f"{_format_airport_desc(flight.arrival)}",
+    )
     if flight.arrival.scheduled or flight.arrival.estimated or flight.arrival.actual:
         arr_gate = " · ".join(
             p
@@ -222,11 +303,45 @@ def _build_info_panel(flight: TrackedFlight, *, units: str) -> Panel:
             if p
         )
         gate_suffix = f" [dim]({arr_gate})[/dim]" if arr_gate else ""
-        table.add_row("Arrive", f"{_format_time(flight.arrival)}{gate_suffix}")
+        arr_rwy = _format_runway_note(flight.arrival, "ON")
+        rwy_suffix = f" [dim]· {arr_rwy}[/dim]" if arr_rwy else ""
+        table.add_row("Arrive", f"{_format_time(flight.arrival)}{gate_suffix}{rwy_suffix}")
 
     table.add_row("Distance", format_distance(flight.position.total_distance_km, units))
     if flight.position.remaining_distance_km is not None:
         table.add_row("Remaining", format_distance(flight.position.remaining_distance_km, units))
+
+    if flight.codeshares:
+        shown_cs = flight.codeshares[:4]
+        cs_text = ", ".join(shown_cs)
+        if len(flight.codeshares) > 4:
+            cs_text += f" (+{len(flight.codeshares) - 4} more)"
+        table.add_row("Codeshare", cs_text)
+
+    fp = flight.flight_plan
+    filed_route = (fp.route if fp and fp.route else None) or flight.extra.get("filed_route")
+    if fp or filed_route:
+        plan_parts: list[str] = []
+        if fp and fp.distance_km is not None:
+            plan_parts.append(format_distance(fp.distance_km, units))
+        if fp and fp.ete_seconds is not None:
+            plan_parts.append(f"ETE {_format_duration(fp.ete_seconds)}")
+        if fp and fp.altitude_m is not None:
+            plan_parts.append(format_altitude(fp.altitude_m, units))
+        if fp and fp.airspeed_kmh is not None:
+            plan_parts.append(format_speed(fp.airspeed_kmh, units))
+        elif fp and fp.airspeed_mach is not None:
+            plan_parts.append(f"M{fp.airspeed_mach:.2f}")
+        if plan_parts:
+            table.add_row("Plan", " · ".join(plan_parts))
+        if isinstance(filed_route, str) and filed_route.strip():
+            route_str = filed_route.strip()
+            if len(route_str) > 64:
+                route_str = route_str[:61].rstrip() + "…"
+            table.add_row("Filed Rte", f"[dim]{route_str}[/dim]")
+
+    if flight.inbound_flight_id:
+        table.add_row("Inbound", f"{flight.inbound_flight_id} [dim](--follow-inbound)[/dim]")
 
     # Aircraft
     table.add_row("", "")
@@ -245,6 +360,13 @@ def _build_info_panel(flight: TrackedFlight, *, units: str) -> Panel:
             table.add_row("ICAO24", ac.icao24)
     else:
         table.add_row("Type", "—")
+    if flight.extra.get("owner"):
+        owner_text = str(flight.extra["owner"])
+        if flight.extra.get("year"):
+            owner_text = f"{owner_text} [dim]({flight.extra['year']})[/dim]"
+        table.add_row("Owner", owner_text)
+    if flight.airline_country:
+        table.add_row("Carrier", flight.airline_country)
 
     # Telemetry
     table.add_row("", "")
@@ -252,10 +374,20 @@ def _build_info_panel(flight: TrackedFlight, *, units: str) -> Panel:
     live = flight.live
     if live:
         table.add_row("Altitude", format_altitude(live.altitude_m, units))
+        if live.altitude_geom_m is not None:
+            table.add_row("Geom Alt", format_altitude(live.altitude_geom_m, units))
         table.add_row("Ground Spd", format_speed(live.speed_horizontal_kmh, units))
         if live.tas_kmh is not None:
             table.add_row("True Airspd", format_speed(live.tas_kmh, units))
-        vspd = format_vertical_speed(live.speed_vertical_mps, units, live.altitude_trend)
+        if live.ias_kmh is not None:
+            table.add_row("Ind Airspd", format_speed(live.ias_kmh, units))
+        mach_val = live.mach if live.mach is not None else flight.extra.get("mach")
+        if mach_val is not None:
+            table.add_row("Mach", f"{float(mach_val):.2f}")
+        vspd_val = live.speed_vertical_mps
+        if vspd_val is None:
+            vspd_val = live.geom_vertical_mps
+        vspd = format_vertical_speed(vspd_val, units, live.altitude_trend)
         if vspd != "—":
             table.add_row("Vert Rate", vspd)
         hdg = flight.position.heading_deg
@@ -263,9 +395,50 @@ def _build_info_panel(flight: TrackedFlight, *, units: str) -> Panel:
             "Heading",
             f"{hdg:.0f}° {compass_cardinal(hdg)}" if hdg is not None else "—",
         )
+        wind_text = _format_wind(live, hdg, units)
+        if wind_text:
+            table.add_row("Wind", wind_text)
+        temp_parts: list[str] = []
+        if live.oat_c is not None:
+            temp_parts.append(f"OAT {live.oat_c:.0f}°C")
+        if live.tat_c is not None:
+            temp_parts.append(f"TAT {live.tat_c:.0f}°C")
+        if temp_parts:
+            table.add_row("Temp", " · ".join(temp_parts))
+        ap_parts: list[str] = []
+        if live.nav_altitude_mcp_m is not None:
+            ap_parts.append(f"MCP {format_altitude(live.nav_altitude_mcp_m, units)}")
+        if live.nav_heading_deg is not None:
+            ap_parts.append(f"HDG {live.nav_heading_deg:.0f}°")
+        if live.nav_qnh_hpa is not None:
+            ap_parts.append(f"QNH {live.nav_qnh_hpa:.0f} hPa")
+        if ap_parts:
+            ap_text = " · ".join(ap_parts)
+            if live.nav_modes:
+                ap_text = f"{ap_text} [dim]({','.join(live.nav_modes)})[/dim]"
+            table.add_row("Autopilot", ap_text)
+        if live.emergency:
+            table.add_row("Emergency", f"[bold red]{live.emergency.upper()}[/bold red]")
         table.add_row("Position", format_coord(live.lat, live.lon))
         src_note = f" [dim]({live.update_source})[/dim]" if live.update_source else ""
         table.add_row("Updated", f"{format_age(live.updated)}{src_note}")
+        sqk_val = live.squawk or flight.extra.get("squawk")
+        if sqk_val:
+            sqk_style = "bold red" if str(sqk_val) in {"7500", "7600", "7700"} else ""
+            table.add_row(
+                "Squawk",
+                f"[{sqk_style}]{sqk_val}[/{sqk_style}]" if sqk_style else str(sqk_val),
+            )
+        flags = decode_db_flags(live.db_flags)
+        meta_parts: list[str] = []
+        if flags:
+            meta_parts.append(", ".join(flags))
+        if live.category:
+            meta_parts.append(f"Cat {live.category}")
+        if meta_parts:
+            table.add_row("Flags", " · ".join(meta_parts))
+        if live.rssi is not None:
+            table.add_row("Signal", f"{live.rssi:.1f} dBFS")
     else:
         pos = flight.position
         table.add_row(
@@ -280,11 +453,10 @@ def _build_info_panel(flight: TrackedFlight, *, units: str) -> Panel:
             table.add_row("Source", "[green]Scheduled — not yet departed[/green]")
         elif pos.source == "landed":
             table.add_row("Source", "[red]Flight arrived[/red]")
-
-    if flight.extra.get("squawk"):
-        table.add_row("Squawk", str(flight.extra["squawk"]))
-    if flight.extra.get("mach") is not None:
-        table.add_row("Mach", f"{float(flight.extra['mach']):.2f}")
+        if flight.extra.get("squawk"):
+            table.add_row("Squawk", str(flight.extra["squawk"]))
+        if flight.extra.get("mach") is not None:
+            table.add_row("Mach", f"{float(flight.extra['mach']):.2f}")
 
     return Panel(table, title="Flight Data", border_style="cyan")
 
@@ -296,6 +468,7 @@ def build_dashboard(
     ascii_mode: bool = False,
     units: str = "aviation",
     show_grid: bool = True,
+    show_profile: bool = True,
     map_width: int | None = None,
     map_height: int | None = None,
 ) -> RenderableType:
@@ -339,6 +512,17 @@ def build_dashboard(
         border_style="blue",
         padding=(0, 1),
     )
+    profile_panel = (
+        render_track_profile(
+            flight.track,
+            mw,
+            height=5,
+            ascii_mode=ascii_mode,
+            units=units,
+        )
+        if show_profile
+        else None
+    )
     info_panel = _build_info_panel(flight, units=units)
 
     items: list[RenderableType] = [
@@ -352,13 +536,18 @@ def build_dashboard(
         items.append(note)
 
     if wide:
+        left_col: RenderableType = (
+            Group(map_panel, profile_panel) if profile_panel is not None else map_panel
+        )
         layout = Table.grid(expand=True)
         layout.add_column(ratio=62)
         layout.add_column(ratio=38)
-        layout.add_row(map_panel, info_panel)
+        layout.add_row(left_col, info_panel)
         items.append(layout)
     else:
         items.append(map_panel)
+        if profile_panel is not None:
+            items.append(profile_panel)
         items.append(info_panel)
 
     return Group(*items)

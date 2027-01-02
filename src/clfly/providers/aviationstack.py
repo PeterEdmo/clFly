@@ -188,6 +188,8 @@ class AviationstackProvider:
             scheduled=parse_iso_datetime(info.get("scheduled")),
             estimated=parse_iso_datetime(info.get("estimated")),
             actual=parse_iso_datetime(info.get("actual")),
+            runway_estimated=parse_iso_datetime(info.get("estimated_runway")),
+            runway_actual=parse_iso_datetime(info.get("actual_runway")),
             coord=coord,
         )
 
@@ -250,8 +252,16 @@ class AviationstackProvider:
 
         raw_flight = row.get("flight") if isinstance(row.get("flight"), dict) else {}
         raw_airline = row.get("airline") if isinstance(row.get("airline"), dict) else {}
-        status = str(row.get("flight_status") or "unknown").capitalize()
+        status_raw = str(row.get("flight_status") or "unknown").strip().lower()
+        status = status_raw.capitalize()
         position = estimate_position(dep, arr, live, status)
+
+        codeshares: list[str] = []
+        raw_cs = raw_flight.get("codeshared")
+        if isinstance(raw_cs, dict):
+            cs_code = raw_cs.get("flight_iata") or raw_cs.get("flight_icao")
+            if isinstance(cs_code, str) and cs_code.strip():
+                codeshares.append(cs_code.strip().upper())
 
         return TrackedFlight(
             flight_iata=raw_flight.get("iata"),
@@ -266,4 +276,7 @@ class AviationstackProvider:
             live=live,
             position=position,
             provider=self.name,
+            codeshares=codeshares,
+            diverted=(status_raw == "diverted"),
+            cancelled=(status_raw == "cancelled"),
         )

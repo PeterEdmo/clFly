@@ -6,10 +6,12 @@ import unittest
 from datetime import UTC, datetime, timedelta
 
 from clfly.geo import (
+    dest_point,
     estimate_position,
     fit_viewport,
     great_circle_points,
     haversine_km,
+    headwind_component_kmh,
     initial_bearing_deg,
     project_progress,
     slerp_coord,
@@ -106,6 +108,23 @@ class TestGeo(unittest.TestCase):
         self.assertTrue(0 <= sx < 120 and 0 <= sy < 48)
         self.assertTrue(0 <= lx < 120 and 0 <= ly < 48)
         self.assertLess(sx, lx)
+
+    def test_dest_point_round_trip_and_antimeridian(self) -> None:
+        self.assertEqual(dest_point(JFK, 90.0, 0.0), JFK)
+        pt = dest_point(JFK, 90.0, 92.6)  # ~50 nm east
+        self.assertAlmostEqual(haversine_km(JFK, pt), 92.6, delta=0.5)
+        self.assertAlmostEqual(initial_bearing_deg(JFK, pt), 90.0, delta=0.5)
+        # Crossing the antimeridian wraps cleanly into [-180, 180)
+        pacific = Coord(lat=0.0, lon=179.0)
+        crossed = dest_point(pacific, 90.0, 250.0)
+        self.assertGreaterEqual(crossed.lon, -180.0)
+        self.assertLess(crossed.lon, 0.0)
+
+    def test_headwind_component_signs(self) -> None:
+        # Flying east (90 deg): wind from east (90) = headwind (+), west (270) = tailwind (-)
+        self.assertAlmostEqual(headwind_component_kmh(90.0, 90.0, 100.0), 100.0, places=3)
+        self.assertAlmostEqual(headwind_component_kmh(90.0, 270.0, 100.0), -100.0, places=3)
+        self.assertAlmostEqual(headwind_component_kmh(90.0, 0.0, 100.0), 0.0, places=3)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from clfly.providers.adsblol import AdsbLolProvider
 from clfly.providers.aeroapi import AeroAPIProvider
 from clfly.providers.aviationstack import AviationstackProvider
 from clfly.providers.base import (
+    AirspaceProvider,
     AuthError,
     FlightNotFoundError,
     FlightProvider,
@@ -11,6 +12,8 @@ from clfly.providers.base import (
     MissingApiKeyError,
     ProviderError,
     QuotaExceededError,
+    RegistrationProvider,
+    normalize_registration,
     parse_flight_ident,
 )
 from clfly.providers.chain import ProviderChain
@@ -18,6 +21,7 @@ from clfly.providers.chain import ProviderChain
 __all__ = [
     "AdsbLolProvider",
     "AeroAPIProvider",
+    "AirspaceProvider",
     "AuthError",
     "AviationstackProvider",
     "FlightNotFoundError",
@@ -27,5 +31,7 @@ __all__ = [
     "ProviderChain",
     "ProviderError",
     "QuotaExceededError",
+    "RegistrationProvider",
+    "normalize_registration",
     "parse_flight_ident",
 ]

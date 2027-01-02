@@ -2,9 +2,9 @@
 
 Terminal flight tracker with crisp Unicode Braille maps (`2×4` subpixels per cell), bundled Natural Earth 110m coastlines, and a provider-agnostic backend that automatically falls back across:
 
-1. **FlightAware AeroAPI v4** (`AEROAPI_API_KEY`) — actual flown track, schedules, delays, aircraft type, live position (HTTPS).
-2. **Aviationstack** (`AVIATIONSTACK_API_KEY`) — schedules, gates/terminals, delays, live telemetry (uses `http://` by default for free tier).
-3. **`adsb.lol` + `adsbdb`** (zero-key fallback) — live ADS-B position, ground speed, true airspeed (`tas`) when broadcast, and route origin/destination lookup.
+1. **FlightAware AeroAPI v4** (`AEROAPI_API_KEY`) — actual flown track with altitude/groundspeed profile sparkline, schedules, runway & gate times, delays, codeshares, flight plan (distance, ETE, filed altitude/airspeed/Mach, route), inbound turnaround hint, aircraft type, tail registration lookup, and live position (HTTPS).
+2. **Aviationstack** (`AVIATIONSTACK_API_KEY`) — schedules, gates/terminals, runway times, codeshares, delays, and live telemetry (uses `http://` by default for free tier).
+3. **`adsb.lol` + `adsbdb`** (zero-key fallback) — live ADS-B/MLAT/TIS-B position, wind vector (with headwind/tailwind), OAT/TAT, IAS/TAS/Mach, geometric altitude/rate, autopilot intent (`MCP`/`HDG`/`QNH`/`nav_modes`), emergency/squawk/flags/RSSI, route & midpoint stopover lookup, tail registration queries (`--reg`), and nearby airspace radar (`--near`).
 
 ## Screenshots
 
@@ -15,6 +15,10 @@ Terminal flight tracker with crisp Unicode Braille maps (`2×4` subpixels per ce
 **Aviationstack** (`clfly CHH766 --provider aviationstack`) — Unicode Braille map with live ADS-B telemetry and flight details:
 
 ![clfly tracking Hainan Airlines flight CHH766 from Moscow to Haikou using Aviationstack with live ADS-B telemetry](docs/screenshots/aviationstack.png)
+
+**Nearby Airspace Radar** (`clfly --near ZRH`) — Zero-key `adsb.lol` radar showing 49 live aircraft within 50 nm of Zurich with geodesic range rings and altitude-colored markers:
+
+![clfly nearby airspace radar centered on Zurich airport ZRH showing 49 live aircraft within 50 nm using adsb.lol](docs/screenshots/radar.png)
 
 **ASCII fallback** (`clfly --demo --ascii`) — `--ascii` renderer for terminals without Unicode Braille support:
 
@@ -130,11 +134,13 @@ _CLFLY_COMPLETE=fish_source clfly > ~/.config/fish/completions/clfly.fish
 After installation, run `clfly` from any directory:
 
 ```bash
-clfly --demo          # Transatlantic BA177 with curved track
-clfly --demo QF11     # Transpacific antimeridian crossing
-clfly --demo JL43     # Great-circle estimate (no live ADS-B)
-clfly --demo DAL1     # adsb.lol fallback + True Airspeed
-clfly --demo --ascii  # ASCII fallback renderer
+clfly --demo              # Transatlantic BA177 with track profile, flight plan, codeshares, and inbound hint
+clfly --demo --no-profile # Hide altitude/groundspeed profile sparkline
+clfly --demo QF11         # Transpacific antimeridian crossing
+clfly --demo JL43         # Great-circle estimate (no live ADS-B)
+clfly --demo DAL1         # adsb.lol fallback with wind, OAT/TAT, autopilot intent, and RSSI
+clfly --demo --near JFK   # Offline nearby airspace radar preview
+clfly --demo --ascii      # ASCII fallback renderer
 clfly --demo --units metric
 clfly --demo --json
 ```
@@ -145,24 +151,64 @@ Or run directly from source without installing:
 PYTHONPATH=src python3 -m clfly --demo
 ```
 
-Live tracking:
+Live tracking, tail number queries, and nearby radar:
 
 ```bash
-clfly BA177                      # auto fallback: aeroapi -> aviationstack -> adsb.lol
-clfly BA177 --watch -i 60        # poll every 60s (fetches AeroAPI /track once)
-clfly BA177 --provider adsblol   # force zero-key adsb.lol + adsbdb
-clfly --add-key                   # interactively save an API key to ~/.config/clfly/.env
+clfly BA177                          # auto fallback: aeroapi -> aviationstack -> adsb.lol
+clfly BA177 --watch -i 60            # poll every 60s (fetches AeroAPI /track once)
+clfly BA177 --follow-inbound         # follow AeroAPI inbound leg (skips /track unless --refresh-track)
+clfly BA177 --provider adsblol       # force zero-key adsb.lol + adsbdb
+clfly --reg N502DN                   # track by tail number (AeroAPI / adsb.lol; skips Aviationstack)
+clfly --reg G-XLEA --provider adsblol
+clfly --near ZRH                     # zero-key adsb.lol radar (50 nm default radius)
+clfly --near 47.46,8.55 --radius 100 --max-rows 25
+clfly --near JFK --watch -i 30       # live refreshing radar (warns below 15s for 500/day keyless cap)
+clfly --add-key                      # interactively save an API key to ~/.config/clfly/.env
 clfly --add-key --provider aeroapi
-clfly --usage                    # view local monthly call counts vs caps
+clfly --usage                        # view local monthly call counts vs caps
 ```
 
-To compare Braille vs. ASCII rendering on real flight data with only one API call:
+To compare Braille vs. ASCII rendering on real flight or radar data with only one API call:
 
 ```bash
 clfly BA177 --json > snapshot.json
 clfly --from-json snapshot.json
 clfly --from-json snapshot.json --ascii
+
+clfly --near ZRH --json > radar.json
+clfly --from-json radar.json --ascii
 ```
+
+### Flags Reference
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--provider` | `auto` | `auto`, `aeroapi`, `aviationstack`, or `adsblol` |
+| `--reg TEXT` | — | Track aircraft by tail number / registration (e.g. `N502DN`, `G-XLEA`) |
+| `--near TEXT` | — | Zero-key `adsb.lol` radar around an airport IATA/ICAO code or `LAT,LON` |
+| `--radius INT` | `50` | Search radius in nautical miles for `--near` (`1`–`250`) |
+| `--max-rows INT` | `18` | Maximum aircraft rows shown in the `--near` traffic table (`5`–`100`) |
+| `-w, --watch` | off | Continuously refresh flight telemetry or `--near` radar |
+| `-i, --interval INT` | `60` | Refresh interval in seconds for `--watch` (minimum `5`) |
+| `--keep-watching` | off | Continue polling in `--watch` mode after the flight lands |
+| `--no-profile` | off | Hide the altitude/groundspeed profile sparkline beneath the map |
+| `--follow-inbound` | off | Fetch AeroAPI inbound turnaround leg (`1` call; skips `/track` unless `--refresh-track`) |
+| `--refresh-track` | off | Refetch AeroAPI `/track` on every `--watch` tick (and on `--follow-inbound`) |
+| `--no-track` | off | Skip AeroAPI `/track` fetch to conserve credits |
+| `--icao` | off | Treat `FLIGHT_CODE` explicitly as ICAO |
+| `--ascii` | off | Use ASCII fallback instead of Unicode Braille |
+| `--units` | `aviation` | Display units: `aviation` or `metric` |
+| `--no-grid` | off | Hide lat/lon graticule dots on the map or radar |
+| `--map-width INT` | auto | Override map/radar width (minimum `20`) |
+| `--map-height INT` | auto | Override map/radar height (minimum `8`) |
+| `--json` | off | Emit structured JSON (`TrackedFlight` or `AirspaceSnapshot`) |
+| `--from-json PATH` | — | Render a saved `--json` flight or radar snapshot offline (`-` for stdin) |
+| `--demo` | off | Render offline sample flight (`BA177`, `JL43`, `QF11`, `DAL1`) or `--near` radar |
+| `--ignore-local-quota` | off | Bypass local monthly request caps |
+| `--no-airport-fallback` | off | Do not call Aviationstack `/v1/airports` if missing from static dataset |
+| `--aviationstack-https` | off | Use HTTPS for Aviationstack (paid plans only) |
+| `--add-key` | off | Interactively save a provider API key to the user config `.env` file |
+| `--usage` | off | Show local monthly API usage and exit |
 
 ## Configuration
 
